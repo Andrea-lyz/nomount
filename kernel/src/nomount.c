@@ -182,7 +182,6 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_rdev = r_inode->i_rdev;
         if (S_ISLNK(r_inode->i_mode)) inode->i_link = r_inode->i_link;
         set_nlink(inode, S_ISDIR(r_inode->i_mode) ? 2 : 1);
-        nm_sync_inode_times(inode, r_inode);
         inode->i_mapping = r_inode->i_mapping;
         inode->i_generation = r_inode->i_generation;
         inode->i_op = (!S_ISDIR(r_inode->i_mode)) ? &nm_file_iops : &nm_dir_iops;
@@ -206,6 +205,11 @@ static void nm_init_prealloc_inode(struct inode *inode, struct nm_inode_info *in
         inode->i_fop = &nm_dir_fops;
         inode->i_flags |= S_PRIVATE;
     }
+
+    if (nm_is_erofs_sb(inode->i_sb) && inode->i_sb->s_root && d_backing_inode(inode->i_sb->s_root))
+        nm_sync_inode_times(inode, d_backing_inode(inode->i_sb->s_root));
+    else if (r_inode)
+        nm_sync_inode_times(inode, r_inode);
 
     info->r_inode = r_inode;
     inode->i_ino = v_ino;
@@ -704,6 +708,25 @@ static inline void nm_emit_virtual_children(struct dir_context *ctx, struct nm_n
     if (cur) cur->index = (s32)id;
 }
 
+static bool nm_dir_has_visible_virtual(struct nm_node *dir_node, uid_t fsuid, bool native_view, bool dedupe)
+{
+    if (unlikely(!dir_node)) return false;
+
+    rcu_guard();
+    struct nm_child_array *array = rcu_dereference(dir_node->children);
+    if (!array) return false;
+    struct nm_child *entries = nm_entries(array);
+    for (u32 id = 0; id < (u32)array->count; id++) {
+        struct nm_node *node = entries[id].node;
+        struct nm_rule *rule = nm_select_rule(node, fsuid);
+        if (rule && !(rule->flags & NM_FLAG_WHITEOUT) &&
+            !(dedupe && (node->flags & NM_NODE_STOCK_EXISTS) && node->v_ino == node->stock_ino) &&
+            (!native_view || nm_rule_needs_readdir(node, rule)))
+            return true;
+    }
+    return false;
+}
+
 static int nm_iterate_view(struct file *file, struct dir_context *ctx, const struct file_operations *fop,
                            struct nm_node *dir_node, bool native_view, bool opaque, uid_t fsuid, bool uid_blocked)
 {
@@ -806,8 +829,10 @@ static int nm_iterate_view(struct file *file, struct dir_context *ctx, const str
 emit_virtual:
     if (likely(!uid_blocked)) {
         bool dedupe = no_proxy && !opaque && real_file && native_view;
-        struct nm_dir_cursor *cur = nm_dir_cursor_new(file, 0, dedupe);
-        if (cur) nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, dedupe, cur);
+        if (nm_dir_has_visible_virtual(dir_node, fsuid, native_view, dedupe)) {
+            struct nm_dir_cursor *cur = nm_dir_cursor_new(file, 0, dedupe);
+            if (cur) nm_emit_virtual_children(ctx, dir_node, fsuid, native_view, dedupe, cur);
+        }
     }
     return res;
 }
@@ -1334,6 +1359,8 @@ static int nm_getattr(IDMAP_ARG const struct path *path, struct kstat *stat, u32
             stat->mode = nm_visible_mode(stat->mode);
         }
     }
+    if (likely(res == 0))
+        nm_erofs_normalize_kstat(v_inode, stat);
 
     return res;
 }
@@ -1906,7 +1933,7 @@ static struct nm_node *nm_alloc_node(const char *path, u16 len, u32 hash)
     memcpy(node->path, path, len);
     node->path_len = len;
     node->path_hash = hash;
-    node->v_ino = hash;
+    node->v_ino = (hash & 0x3FFFFFFFU) ?: 1U;
     return node;
 }
 
@@ -2339,6 +2366,25 @@ static inline void nm_copy_rule(struct nm_rule *dst, const struct nm_rule *src)
     if (dst->r_path.dentry) path_get(&dst->r_path);
 }
 
+static void nm_bound_erofs_v_ino(struct nm_node *node, struct super_block *sb)
+{
+    struct kstatfs kfs;
+    u64 max_nid;
+    u32 limit;
+
+    if (!sb->s_root || !sb->s_op || !sb->s_op->statfs)
+        return;
+    memset(&kfs, 0, sizeof(kfs));
+    if (sb->s_op->statfs(sb->s_root, &kfs) != 0 || !kfs.f_blocks || kfs.f_bsize < 4096)
+        return;
+    max_nid = ((u64)kfs.f_blocks * (u64)kfs.f_bsize) >> 5;
+    if (max_nid > 0x3FFFFFFFULL)
+        max_nid = 0x3FFFFFFFULL;
+    limit = (u32)max_nid;
+    if (limit > 2U)
+        node->v_ino = 1U + (node->path_hash % (limit - 1U));
+}
+
 static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_node, const struct path *parent, const char *name)
 {
     struct nm_rule_array *rules;
@@ -2374,6 +2420,8 @@ static void nm_prepare_native_file(struct nm_node *node, struct nm_node *parent_
     int err = vfs_path_lookup(parent->dentry, parent->mnt, name, 0, &path);
     if (err == -ENOENT) {
         if (record) node->flags |= NM_NODE_STOCK_ABSENT;
+        if (nm_is_erofs_sb(parent->dentry->d_sb))
+            nm_bound_erofs_v_ino(node, parent->dentry->d_sb);
         return;
     }
     if (err) return;

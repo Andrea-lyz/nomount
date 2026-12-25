@@ -11,6 +11,7 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/magic.h>
+#include <linux/statfs.h>
 #include <linux/exportfs.h>
 #include <linux/key-type.h>
 #include <linux/highmem.h>
@@ -395,6 +396,58 @@ static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_in
     v_inode->i_atime = r_inode->i_atime;
     v_inode->i_mtime = r_inode->i_mtime;
     v_inode->i_ctime = r_inode->i_ctime;
+#endif
+}
+
+static inline bool nm_is_erofs_sb(const struct super_block *sb)
+{
+#ifdef EROFS_SUPER_MAGIC_V1
+    return sb && sb->s_magic == EROFS_SUPER_MAGIC_V1 && sb_rdonly(sb);
+#else
+    return false;
+#endif
+}
+
+static inline void nm_copy_kstat_times(struct kstat *stat, const struct inode *src)
+{
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
+    stat->atime.tv_sec = src->i_atime_sec;
+    stat->atime.tv_nsec = src->i_atime_nsec;
+    stat->mtime.tv_sec = src->i_mtime_sec;
+    stat->mtime.tv_nsec = src->i_mtime_nsec;
+    stat->ctime.tv_sec = src->i_ctime_sec;
+    stat->ctime.tv_nsec = src->i_ctime_nsec;
+#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+    stat->atime = src->i_atime;
+    stat->mtime = src->i_mtime;
+    stat->ctime = inode_get_ctime(src);
+#else
+    stat->atime = src->i_atime;
+    stat->mtime = src->i_mtime;
+    stat->ctime = src->i_ctime;
+#endif
+}
+
+static inline void nm_erofs_normalize_kstat(struct inode *v_inode, struct kstat *stat)
+{
+    struct super_block *sb = v_inode->i_sb;
+    struct dentry *root;
+
+    if (!nm_is_erofs_sb(sb))
+        return;
+
+    root = sb->s_root;
+    if (root && d_backing_inode(root))
+        nm_copy_kstat_times(stat, d_backing_inode(root));
+
+#ifdef NM_HAS_GETATTR_REQUEST_MASK
+    stat->attributes = STATX_ATTR_IMMUTABLE;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
+    stat->attributes_mask = STATX_ATTR_COMPRESSED | STATX_ATTR_IMMUTABLE;
+#endif
+    stat->result_mask &= ~STATX_BTIME;
+    stat->btime.tv_sec = 0;
+    stat->btime.tv_nsec = 0;
 #endif
 }
 
