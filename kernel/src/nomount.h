@@ -115,6 +115,7 @@ struct nm_child_array {
     struct rcu_head rcu;
     int count;
     u16 bucket_slots;
+    u64 bloom[2];
     u32 starts[] __aligned(4);
 };
 
@@ -381,6 +382,7 @@ static inline void nm_sync_inode_size(struct inode *v_inode, struct inode *r_ino
 
 static inline void nm_sync_inode_times(struct inode *v_inode, struct inode *r_inode)
 {
+    if (!r_inode) return;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
     v_inode->i_atime_sec = r_inode->i_atime_sec;
     v_inode->i_atime_nsec = r_inode->i_atime_nsec;
@@ -408,49 +410,6 @@ static inline bool nm_is_erofs_sb(const struct super_block *sb)
 #endif
 }
 
-static inline void nm_copy_kstat_times(struct kstat *stat, const struct inode *src)
-{
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0)
-    stat->atime.tv_sec = src->i_atime_sec;
-    stat->atime.tv_nsec = src->i_atime_nsec;
-    stat->mtime.tv_sec = src->i_mtime_sec;
-    stat->mtime.tv_nsec = src->i_mtime_nsec;
-    stat->ctime.tv_sec = src->i_ctime_sec;
-    stat->ctime.tv_nsec = src->i_ctime_nsec;
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    stat->atime = src->i_atime;
-    stat->mtime = src->i_mtime;
-    stat->ctime = inode_get_ctime(src);
-#else
-    stat->atime = src->i_atime;
-    stat->mtime = src->i_mtime;
-    stat->ctime = src->i_ctime;
-#endif
-}
-
-static inline void nm_erofs_normalize_kstat(struct inode *v_inode, struct kstat *stat)
-{
-    struct super_block *sb = v_inode->i_sb;
-    struct dentry *root;
-
-    if (!nm_is_erofs_sb(sb))
-        return;
-
-    root = sb->s_root;
-    if (root && d_backing_inode(root))
-        nm_copy_kstat_times(stat, d_backing_inode(root));
-
-#ifdef NM_HAS_GETATTR_REQUEST_MASK
-    stat->attributes = STATX_ATTR_IMMUTABLE;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
-    stat->attributes_mask = STATX_ATTR_COMPRESSED | STATX_ATTR_IMMUTABLE;
-#endif
-    stat->result_mask &= ~STATX_BTIME;
-    stat->btime.tv_sec = 0;
-    stat->btime.tv_nsec = 0;
-#endif
-}
-
 static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, const struct file_operations *fop)
 {
     if (fop->iterate_shared)
@@ -464,6 +423,16 @@ static inline int nm_call_iterate(struct file *file, struct dir_context *ctx, co
 
 static inline u32 nm_name_hash(const char *name, size_t len) {
     return full_name_hash((const void *)(unsigned long)nm_name_salt, name, len);
+}
+
+static inline bool nm_child_bloom_maybe(const struct nm_child_array *arr, const char *name, size_t len, u32 *hash_out)
+{
+    u32 h = nm_name_hash(name, len);
+
+    *hash_out = h;
+    if (!arr || !arr->count || arr->count > 128)
+        return true;
+    return (arr->bloom[0] >> (h & 63)) & 1 && (arr->bloom[1] >> ((h >> 6) & 63)) & 1;
 }
 
 static inline struct dentry *nm_hash_and_lookup(struct dentry *dir, struct qstr *n) {
